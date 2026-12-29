@@ -4,24 +4,31 @@ const cors = require("cors")
 
 const app = express()
 
+const normalizeOrigin = (url) => (url ? url.trim().replace(/\/+$/, "") : "")
+
 const allowedOrigins = [
-  process.env.FRONTEND_URL,
+  normalizeOrigin(process.env.FRONTEND_URL),
   "http://localhost:5173",
 ].filter(Boolean)
 
 app.use(express.json())
 app.use(cookieParser())
-app.use(
-  cors({
-    origin(origin, callback) {
-      if (!origin || allowedOrigins.includes(origin)) {
-        return callback(null, true)
-      }
-      return callback(new Error("Not allowed by CORS"))
-    },
-    credentials: true,
-  })
-)
+
+const corsOptions = {
+  origin(origin, callback) {
+    const normalized = normalizeOrigin(origin)
+    if (!origin || allowedOrigins.includes(normalized)) {
+      return callback(null, true)
+    }
+    return callback(null, false)
+  },
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"],
+}
+
+app.use(cors(corsOptions))
+app.options(/.*/, cors(corsOptions))
 
 /* require all the routes here */
 const authRouter = require("./routes/auth.routes")
