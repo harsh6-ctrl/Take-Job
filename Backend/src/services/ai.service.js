@@ -9,7 +9,7 @@ const ai = new GoogleGenAI({
 const PRIMARY_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite"
 const FALLBACK_MODELS = [
     PRIMARY_MODEL,
-    "gemini-2.5-flash-lite"
+    "gemini-3.5-flash-lite"
 ].filter((model, index, arr) => model && arr.indexOf(model) === index)
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
