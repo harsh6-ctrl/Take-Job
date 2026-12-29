@@ -1,6 +1,5 @@
 const { GoogleGenAI, Type } = require("@google/genai")
-const { z } = require("zod")
-const puppeteer = require("puppeteer")
+const PDFDocument = require("pdfkit")
 
 const ai = new GoogleGenAI({
     apiKey: process.env.GOOGLE_GENAI_API_KEY || process.env.GOOGLE_API_KEY
@@ -8,9 +7,10 @@ const ai = new GoogleGenAI({
 
 const PRIMARY_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite"
 const FALLBACK_MODELS = [
-    PRIMARY_MODEL,
-    "gemini-2.5-flash-lite"
-].filter((model, index, arr) => model && arr.indexOf(model) === index)
+    ...new Set([PRIMARY_MODEL, "gemini-3.1-flash-lite", "gemini-3.8-flash"])
+]
+const MAX_ATTEMPTS = 3
+const RETRYABLE_STATUS = [429, 500, 502, 503, 504]
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -96,29 +96,36 @@ function parseJsonResponse(text) {
 }
 
 async function generateContentWithRetry(params) {
+    let busyError
     let lastError
 
     for (const model of FALLBACK_MODELS) {
-        for (let attempt = 0; attempt < 3; attempt++) {
+        for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
             try {
-                return await ai.models.generateContent({
-                    ...params,
-                    model
-                })
+                return await ai.models.generateContent({ ...params, model })
             } catch (err) {
                 lastError = err
                 const status = err?.status || err?.error?.code
-                const isRetryable = status === 503 || status === 429 || status === 500
 
-                if (!isRetryable || attempt === 2) {
-                    break
+                // Model not available for this API key: try the next one
+                if (status === 404) break
+
+                // Bad request, bad key etc: retrying will not help
+                if (status && !RETRYABLE_STATUS.includes(status)) throw err
+
+                busyError = err
+                console.warn(`Gemini ${model} failed (${status || err.message}), attempt ${attempt + 1}`)
+
+                if (attempt < MAX_ATTEMPTS - 1) {
+                    // about 1s, then 2s, plus jitter
+                    await sleep(1000 * 2 ** attempt + Math.random() * 500)
                 }
-                await sleep(1000 * (attempt + 1) + Math.floor(Math.random() * 400))
             }
         }
     }
 
-    throw lastError
+    // Prefer the "busy" error so a missing fallback model does not hide it
+    throw busyError || lastError
 }
 
 async function generateInterviewReport({ resume, selfDescription, jobDescription }) {
@@ -163,39 +170,95 @@ ${jobDescription}
     return parsed
 }
 
-async function generatePdfFromHtml(htmlContent) {
-    const browser = await puppeteer.launch({
-        headless: true,
-        args: ["--no-sandbox", "--disable-setuid-sandbox"]
-    })
+// The built-in PDF fonts only cover Latin characters
+function clean(value) {
+    return String(value || "")
+        .replace(/\u20B9/g, "Rs. ")
+        .replace(/[\u2192\u27A1]/g, "->")
+        .replace(/[\u2010\u2011\u2012]/g, "-")
+        .replace(/[^\x20-\x7E\xA0-\xFF\u2013\u2014\u2018\u2019\u201C\u201D\u2022\u2026\u20AC\n]/g, "")
+        .trim()
+}
 
-    try {
-        const page = await browser.newPage()
-        await page.setContent(htmlContent, { waitUntil: "networkidle0" })
+function createResumePdf(data) {
+    return new Promise((resolve, reject) => {
+        const doc = new PDFDocument({ size: "A4", margin: 48 })
+        const chunks = []
+        doc.on("data", (chunk) => chunks.push(chunk))
+        doc.on("end", () => resolve(Buffer.concat(chunks)))
+        doc.on("error", reject)
 
-        const pdfBuffer = await page.pdf({
-            format: "A4",
-            margin: {
-                top: "20mm",
-                bottom: "20mm",
-                left: "15mm",
-                right: "15mm"
+        const write = (text, { font = "Helvetica", size = 10, ...options } = {}) => {
+            if (clean(text)) doc.font(font).fontSize(size).text(clean(text), options)
+        }
+
+        write(data.name, { font: "Helvetica-Bold", size: 20, align: "center" })
+        write(data.contact, { align: "center" })
+
+        for (const section of data.sections || []) {
+            doc.moveDown(0.8)
+            // keep a heading from being stranded at the bottom of a page
+            if (doc.y > doc.page.height - 120) doc.addPage()
+            write(clean(section.heading).toUpperCase(), { font: "Helvetica-Bold", size: 11.5 })
+            doc.moveTo(48, doc.y + 1).lineTo(doc.page.width - 48, doc.y + 1).lineWidth(0.7).stroke()
+            doc.moveDown(0.4)
+
+            for (const item of section.items || []) {
+                write(item.title, { font: "Helvetica-Bold", size: 10.5 })
+                write(item.subtitle, { font: "Helvetica-Oblique" })
+                const bullets = (item.bullets || []).map(clean).filter(Boolean)
+                if (bullets.length) {
+                    doc.font("Helvetica").fontSize(10)
+                        .list(bullets, { bulletRadius: 1.8, textIndent: 10, bulletIndent: 4 })
+                }
+                doc.moveDown(0.3)
             }
-        })
+        }
 
-        return pdfBuffer
-    } finally {
-        await browser.close()
-    }
+        doc.end()
+    })
+}
+
+const text = { type: Type.STRING }
+
+const resumeNativeSchema = {
+    type: Type.OBJECT,
+    properties: {
+        name: text,
+        contact: text,
+        sections: {
+            type: Type.ARRAY,
+            items: {
+                type: Type.OBJECT,
+                properties: {
+                    heading: text,
+                    items: {
+                        type: Type.ARRAY,
+                        items: {
+                            type: Type.OBJECT,
+                            properties: {
+                                title: text,
+                                subtitle: text,
+                                bullets: { type: Type.ARRAY, items: text }
+                            }
+                        }
+                    }
+                },
+                required: ["heading", "items"]
+            }
+        }
+    },
+    required: ["name", "contact", "sections"]
 }
 
 async function generateResumePdf({ resume, selfDescription, jobDescription }) {
-    const resumePdfSchema = z.object({
-        html: z.string().min(1)
-    })
-
-    const prompt = `Generate an ATS-friendly HTML resume tailored to the job description.
-Return JSON with a single field "html".
+    const prompt = `Write an ATS-friendly resume tailored to the job description.
+Rules:
+- Use only facts found in the resume and self-description. Never invent skills, experience, numbers or dates.
+- contact: one line with email, phone and links, separated by " | ".
+- sections: for example Summary, Skills, Projects, Experience, Education.
+- Each item may have a title, a subtitle and bullets. For Summary and Skills, use bullets only.
+- Plain text only, no HTML or Markdown. Keep it to 1-2 pages.
 
 Resume:
 ${resume}
@@ -211,20 +274,17 @@ ${jobDescription}
         contents: prompt,
         config: {
             responseMimeType: "application/json",
-            responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                    html: { type: Type.STRING }
-                },
-                required: ["html"]
-            }
+            responseSchema: resumeNativeSchema
         }
     })
 
-    const rawText = extractResponseText(response)
-    const jsonContent = resumePdfSchema.parse(parseJsonResponse(rawText))
+    const data = parseJsonResponse(extractResponseText(response))
 
-    return generatePdfFromHtml(jsonContent.html)
+    if (!data?.name || !data?.sections?.length) {
+        throw new Error("Gemini returned an empty resume. Please retry.")
+    }
+
+    return createResumePdf(data)
 }
 
 module.exports = { generateInterviewReport, generateResumePdf }
