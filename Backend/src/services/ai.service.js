@@ -6,15 +6,10 @@ const ai = new GoogleGenAI({
     apiKey: process.env.GOOGLE_GENAI_API_KEY || process.env.GOOGLE_API_KEY
 })
 
-const envFallbacks = (process.env.GEMINI_FALLBACK_MODELS || "")
-    .split(",")
-    .map((m) => m.trim())
-    .filter(Boolean)
-
 const PRIMARY_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite"
 const FALLBACK_MODELS = [
     PRIMARY_MODEL,
-    ...envFallbacks
+    "gemini-2.5-flash-lite"
 ].filter((model, index, arr) => model && arr.indexOf(model) === index)
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -100,27 +95,6 @@ function parseJsonResponse(text) {
     return JSON.parse(cleaned)
 }
 
-function getErrorStatus(err) {
-    return (
-        err?.status ||
-        err?.statusCode ||
-        err?.code ||
-        err?.error?.code ||
-        err?.response?.status
-    )
-}
-
-function isRetryableError(err) {
-    const status = Number(getErrorStatus(err))
-    if ([408, 429, 500, 502, 503, 504].includes(status)) return true
-    const msg = String(err?.message || "").toLowerCase()
-    return (
-        msg.includes("unavailable") ||
-        msg.includes("high demand") ||
-        msg.includes("timeout")
-    )
-}
-
 async function generateContentWithRetry(params) {
     let lastError
 
@@ -133,20 +107,13 @@ async function generateContentWithRetry(params) {
                 })
             } catch (err) {
                 lastError = err
-                const status = getErrorStatus(err)
-                console.warn(
-                    `[AI] model=${model} attempt=${attempt + 1} failed (${status}):`,
-                    err?.message
-                )
+                const status = err?.status || err?.error?.code
+                const isRetryable = status === 503 || status === 429 || status === 500
 
-                if (!isRetryableError(err)) {
+                if (!isRetryable || attempt === 2) {
                     break
                 }
-
-                if (attempt < 2) {
-                    const backoff = 1200 * (attempt + 1) + Math.floor(Math.random() * 600)
-                    await sleep(backoff)
-                }
+                await sleep(1000 * (attempt + 1) + Math.floor(Math.random() * 400))
             }
         }
     }
@@ -162,7 +129,7 @@ Requirements:
 - technicalQuestions: at least 5 items (question, intention, answer)
 - behavioralQuestions: at least 3 items (question, intention, answer)
 - skillGaps: at least 2 items (skill, severity: "low" | "medium" | "high")
-- preparationPlan: at least 7 day-wise items (day, focus, tasks)
+- preparationPlan: at least 3 day-wise items (day, focus, tasks)
 
 Resume:
 ${resume}
@@ -197,43 +164,28 @@ ${jobDescription}
 }
 
 async function generatePdfFromHtml(htmlContent) {
-    const launchOptions = {
+    const browser = await puppeteer.launch({
         headless: true,
-        args: [
-            "--no-sandbox",
-            "--disable-setuid-sandbox",
-            "--disable-dev-shm-usage",
-            "--disable-gpu",
-            "--no-zygote",
-            "--single-process"
-        ]
-    }
-
-    if (process.env.PUPPETEER_EXECUTABLE_PATH) {
-        launchOptions.executablePath = process.env.PUPPETEER_EXECUTABLE_PATH
-    }
-
-    const browser = await puppeteer.launch(launchOptions)
+        args: ["--no-sandbox", "--disable-setuid-sandbox"]
+    })
 
     try {
         const page = await browser.newPage()
-        page.setDefaultTimeout(30000)
-        await page.setContent(htmlContent, { waitUntil: "domcontentloaded" })
+        await page.setContent(htmlContent, { waitUntil: "networkidle0" })
 
         const pdfBuffer = await page.pdf({
             format: "A4",
-            printBackground: true,
             margin: {
-                top: "15mm",
-                bottom: "15mm",
-                left: "12mm",
-                right: "12mm"
+                top: "20mm",
+                bottom: "20mm",
+                left: "15mm",
+                right: "15mm"
             }
         })
 
         return pdfBuffer
     } finally {
-        await browser.close().catch(() => {})
+        await browser.close()
     }
 }
 
@@ -243,7 +195,7 @@ async function generateResumePdf({ resume, selfDescription, jobDescription }) {
     })
 
     const prompt = `Generate an ATS-friendly HTML resume tailored to the job description.
-Return JSON with a single field "html" and resume should be look like a human generated,professional.
+Return JSON with a single field "html".
 
 Resume:
 ${resume}
