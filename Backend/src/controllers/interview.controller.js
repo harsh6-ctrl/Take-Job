@@ -9,7 +9,7 @@ async function extractPdfText(buffer) {
     }
 
     if (pdfParse?.PDFParse) {
-        const parser = new pdfParse.PDFParse(Uint8Array.from(buffer))
+        const parser = new pdfParse.PDFParse({ data: Uint8Array.from(buffer) })
         const parsed = await parser.getText()
         return parsed?.text || ""
     }
@@ -37,7 +37,13 @@ async function generateInterViewReportController(req, res) {
             })
         }
 
-        const resumeText = await extractPdfText(req.file.buffer)
+        const resumeText = (await extractPdfText(req.file.buffer)).trim()
+        if (!resumeText) {
+            return res.status(400).json({
+                message: "Could not extract text from the uploaded PDF. Please upload a text-based resume."
+            })
+        }
+
         const { selfDescription = "", jobDescription = "" } = req.body
 
         const interViewReportByAi = await generateInterviewReport({
@@ -49,11 +55,11 @@ async function generateInterViewReportController(req, res) {
         const title = resolveReportTitle(interViewReportByAi, req.body)
 
         const interviewReport = await interviewReportModel.create({
+            ...interViewReportByAi,
             user: req.user.id,
             resume: resumeText,
             selfDescription,
             jobDescription,
-            ...interViewReportByAi,
             title
         })
 
@@ -62,6 +68,7 @@ async function generateInterViewReportController(req, res) {
             interviewReport
         })
     } catch (error) {
+        console.error("generateInterViewReportController error:", error)
         const status = error?.status || error?.error?.code
 
         if (error?.name === "ValidationError") {
@@ -105,6 +112,7 @@ async function getInterviewReportByIdController(req, res) {
             interviewReport
         })
     } catch (error) {
+        console.error("getInterviewReportByIdController error:", error)
         return res.status(500).json({
             message: error?.message || "Failed to fetch interview report."
         })
@@ -126,6 +134,7 @@ async function getAllInterviewReportsController(req, res) {
             interviewReports
         })
     } catch (error) {
+        console.error("getAllInterviewReportsController error:", error)
         return res.status(500).json({
             message: error?.message || "Failed to fetch interview reports."
         })
@@ -165,6 +174,7 @@ async function generateResumePdfController(req, res) {
 
         return res.send(pdfBuffer)
     } catch (error) {
+        console.error("generateResumePdfController error:", error)
         const status = error?.status || error?.error?.code
 
         if (status === 503 || status === 429) {
